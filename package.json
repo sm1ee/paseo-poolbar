@@ -5,9 +5,14 @@
   "description": "Pooled AI coding quotas (codex-lb, CLIProxyAPI, local CLIs) in Paseo.",
   "license": "MIT",
   "author": "sm1ee",
-  "repository": { "type": "git", "url": "git+https://github.com/sm1ee/paseo-poolbar.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sm1ee/paseo-poolbar.git"
+  },
   "homepage": "https://github.com/sm1ee/paseo-poolbar#readme",
-  "bugs": { "url": "https://github.com/sm1ee/paseo-poolbar/issues" },
+  "bugs": {
+    "url": "https://github.com/sm1ee/paseo-poolbar/issues"
+  },
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
