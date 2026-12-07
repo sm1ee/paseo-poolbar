@@ -1,0 +1,8 @@
+{
+  "id": "poolbar",
+  "name": "PoolBar",
+  "description": "Pooled AI coding quotas from codex-lb, CLIProxyAPI, and local CLIs in Paseo.",
+  "requirements": {
+    "paseo": ">=0.11.4"
+  }
+}

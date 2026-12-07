@@ -1,0 +1,40 @@
+{
+  "name": "paseo-poolbar",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pooled AI coding quotas (codex-lb, CLIProxyAPI, local CLIs) in Paseo.",
+  "license": "MIT",
+  "author": "sm1ee",
+  "repository": { "type": "git", "url": "git+https://github.com/sm1ee/paseo-poolbar.git" },
+  "homepage": "https://github.com/sm1ee/paseo-poolbar#readme",
+  "bugs": { "url": "https://github.com/sm1ee/paseo-poolbar/issues" },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "README.md",
+    "LICENSE",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/",
+    "assets/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.11.4",
+    "@types/node": "^22.15.0",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.6",
+    "zod": "^4.4.3"
+  }
+}
