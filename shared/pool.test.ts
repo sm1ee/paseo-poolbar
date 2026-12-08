@@ -96,3 +96,45 @@ describe("pooling helpers", () => {
     expect([acct("a", "cpa", "a", null), acct("b", "cpa", "b", 50), acct("c", "cpa", "c", 10)].sort(worstFirst).map((a) => a.id)).toEqual(["c", "b", "a"]);
   });
 });
+
+describe("reset options", () => {
+  const now = Date.parse("2026-12-08T00:00:00Z");
+  const grant = (id: string, clears: string[], extra: Record<string, unknown> = {}) => ({ id, resets_left: 1, usable_now: true, use_requires_limit: true, clears, ...extra });
+
+  it("groups usable Claude grants and ranks Full above Weekly", async () => {
+    const { parseClaudeResets } = await import("./pool");
+    const out = parseClaudeResets({ eligible: true, at_limit: true, grants: [
+      grant("w1", ["seven_day"]), grant("f1", ["seven_day", "seven_day_overage_included"]), grant("w2", ["seven_day"], { ends_at: "2026-12-20T00:00:00Z" }),
+    ] }, "org-1", now);
+    expect(out.map((o) => [o.title, o.count, o.grantId])).toEqual([["Reset Full", 1, "f1"], ["Reset Weekly", 2, "w2"]]);
+    expect(out[0].orgId).toBe("org-1");
+  });
+
+  it("offers nothing when not at the limit, paused, expired, or cooling down", async () => {
+    const { parseClaudeResets } = await import("./pool");
+    expect(parseClaudeResets({ eligible: true, at_limit: false, grants: [grant("a", ["seven_day"])] }, null, now)).toEqual([]);
+    expect(parseClaudeResets({ eligible: true, at_limit: true, grants: [grant("a", ["seven_day"], { paused: true })] }, null, now)).toEqual([]);
+    expect(parseClaudeResets({ eligible: true, at_limit: true, grants: [grant("a", ["seven_day"], { ends_at: "2026-12-01T00:00:00Z" })] }, null, now)).toEqual([]);
+    expect(parseClaudeResets({ eligible: true, at_limit: true, cooldown_until: "2026-12-09T00:00:00Z", grants: [grant("a", ["seven_day"])] }, null, now)).toEqual([]);
+    expect(parseClaudeResets({ eligible: false, at_limit: true, grants: [grant("a", ["seven_day"])] }, null, now)).toEqual([]);
+  });
+
+  it("picks the earliest-expiring Codex credit and skips expired or used ones", async () => {
+    const { parseCodexReset } = await import("./pool");
+    const out = parseCodexReset({ credits: [
+      { id: "late", status: "available", expires_at: "2026-12-30T00:00:00Z" }, { id: "soon", status: "available", expires_at: "2026-12-10T00:00:00Z" },
+      { id: "gone", status: "available", expires_at: "2026-12-01T00:00:00Z" }, { id: "used", status: "used" },
+    ] }, now);
+    expect(out).toMatchObject({ kind: "codex", creditId: "soon", count: 2 });
+    expect(parseCodexReset({ credits: [] }, now)).toBeNull();
+  });
+
+  it("surfaces reset options and org id through parseQuota without leaking internals publicly", async () => {
+    const { publicResetOptions } = await import("./pool");
+    const q = parseQuota("claude", { five_hour: { utilization: 100 }, cedar_ember: { eligible: true, at_limit: true, grants: [grant("g", ["seven_day"])] },
+      claude_profile: { organization: { uuid: "ABC-123" } } }, now);
+    expect(q.resetOptions[0]).toMatchObject({ orgId: "abc-123", grantId: "g" });
+    expect(q.resetCredits).toBe(1);
+    expect(Object.keys(publicResetOptions(q.resetOptions)[0]).sort()).toEqual(["count", "detail", "expiresAt", "id", "title"]);
+  });
+});

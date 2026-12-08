@@ -109,6 +109,16 @@ export class PoolService {
     }
   }
 
+  async cpaReset(accountId: string, optionId: string, requestId: string) {
+    await this.configureCpa();
+    try {
+      const message = await this.cpa.reset(accountId, optionId, requestId);
+      return { ok: true, message, snapshot: await this.snapshot(true) };
+    } catch (error) {
+      return { ok: false, message: `${error instanceof Error ? error.message : "The reset failed."} If the result is uncertain, retry: the same request id is reused.`, snapshot: await this.snapshot(true) };
+    }
+  }
+
   get canSaveCpaLogin(): boolean { return this.cpa.canSaveLogin; }
 
   private async configureCpa(): Promise<void> {

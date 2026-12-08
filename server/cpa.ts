@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ApiError, LBClient, normalizeServerUrl } from "./api";
 import { credentialStore, type CredentialStore } from "./credentials";
-import { normalizeProvider, num, parseQuota, type PoolAccount, type PoolSource, type PoolStatus } from "../shared/pool";
+import { normalizeProvider, num, parseQuota, parseCodexReset, publicResetOptions, type ParsedQuota, type PoolAccount, type PoolSource, type PoolStatus, type ResetOption } from "../shared/pool";
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -11,11 +11,21 @@ const authStatusSchema = z.object({ authRequired: z.boolean().optional(), authen
 const loginSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional() }).passthrough();
 const rpcSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional(), data: z.unknown().optional() }).passthrough();
 
+/** Servers sometimes store a provider's raw JSON error body as the status message. */
+export function readableMessage(raw: string | null): string | null {
+  if (!raw || !raw.startsWith("{")) return raw;
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: unknown } | string; message?: unknown };
+    const inner = typeof parsed.error === "string" ? parsed.error : parsed.error?.message ?? parsed.message;
+    return typeof inner === "string" && inner.trim() ? inner.trim().slice(0, 240) : raw.slice(0, 240);
+  } catch { return raw.slice(0, 240); }
+}
+
 const QUOTA_BATCH = 4;
 const QUOTA_TTL_MS = 5 * 60_000;
 const BACKOFF_MS = 10 * 60_000;
 
-interface Quota { at: number; account: Pick<PoolAccount, "windows" | "plan" | "resetCredits" | "creditBalance"> }
+interface Quota { at: number; account: Pick<PoolAccount, "windows" | "plan" | "resetCredits" | "creditBalance">; options: ResetOption[] }
 interface Failure { until: number; message: string }
 
 export class CpaService {
@@ -25,6 +35,7 @@ export class CpaService {
   private connection: { revision: number; remote: boolean } | null = null;
   private quotas = new Map<string, Quota>();
   private failures = new Map<string, Failure>();
+  private resetting = new Set<string>();
   private suppressAutoLogin = false;
   private lastLoginError: string | null = null;
   hasSavedLogin = false;
@@ -127,17 +138,23 @@ export class CpaService {
     return this.connection;
   }
 
-  private async apiGet(authIndex: string, url: string, header: Record<string, string>, revision: number | null): Promise<Json> {
-    const payload = await this.management("/requests/api-call", revision, "POST", { authIndex, method: "GET", url, header }, 10_000);
+  private async apiCall(authIndex: string, method: "GET" | "POST", url: string, header: Record<string, string>, revision: number | null, data?: string, timeoutMs = 10_000): Promise<{ code: number; json: Json | null }> {
+    const payload = await this.management("/requests/api-call", revision, "POST", { authIndex, method, url, header, ...(data !== undefined ? { data } : {}) }, timeoutMs);
     const code = num(payload.status_code ?? payload.statusCode) ?? 0;
-    if (code < 200 || code >= 300) throw new Error(`Quota request returned HTTP ${code}.`);
     const raw = payload.body ?? payload.bodyText;
-    const json = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (!isObj(json)) throw new Error("Unexpected quota response.");
+    let json: unknown = raw;
+    if (typeof raw === "string") { try { json = JSON.parse(raw); } catch { json = null; } }
+    return { code, json: isObj(json) ? json : null };
+  }
+
+  private async apiGet(authIndex: string, url: string, header: Record<string, string>, revision: number | null): Promise<Json> {
+    const { code, json } = await this.apiCall(authIndex, "GET", url, header, revision);
+    if (code < 200 || code >= 300) throw new Error(`Quota request returned HTTP ${code}.`);
+    if (!json) throw new Error("Unexpected quota response.");
     return json;
   }
 
-  private async fetchQuota(provider: string, accountId: string | null, authIndex: string, plugin: string | null, revision: number | null): Promise<Quota["account"] | null> {
+  private async fetchQuota(provider: string, accountId: string | null, authIndex: string, plugin: string | null, revision: number | null): Promise<ParsedQuota | null> {
     const base = { Authorization: "Bearer $TOKEN$", Accept: "application/json" };
     if (plugin) {
       const json = await this.management(`/plugins/${encodeURIComponent(plugin)}/quota`, revision, "POST", { auth_index: authIndex });
@@ -195,7 +212,11 @@ export class CpaService {
           try {
             const quota = await this.fetchQuota(account.provider, str(file.account_id ?? file.accountId ?? file.chatgpt_account_id),
               authIndex, str(file.quota_plugin ?? file.quotaPlugin), revision);
-            if (quota) { this.quotas.set(account.id, { at: Date.now(), account: quota }); this.failures.delete(account.id); }
+            if (quota) {
+              const { windows, plan, resetCredits, creditBalance, resetOptions } = quota;
+              this.quotas.set(account.id, { at: Date.now(), account: { windows, plan, resetCredits, creditBalance }, options: resetOptions });
+              this.failures.delete(account.id);
+            }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Quota request failed.";
             const limited = /HTTP 429/.test(message);
@@ -204,8 +225,10 @@ export class CpaService {
         }));
       }
       for (const account of accounts) {
-        const q = this.quotas.get(account.id)?.account;
+        const cached = this.quotas.get(account.id);
+        const q = cached?.account;
         if (q) { account.windows = q.windows; account.plan = q.plan ?? account.plan; account.resetCredits = q.resetCredits; account.creditBalance = q.creditBalance; }
+        if (cached?.options.length) account.resetOptions = publicResetOptions(cached.options);
         const failure = this.failures.get(account.id);
         if (failure && account.status === "ok") account.statusDetail = q ? `Showing last known quota. ${failure.message}` : failure.message;
       }
@@ -226,7 +249,7 @@ export class CpaService {
     const email = str(file.email), label = str(file.label);
     const disabled = file.disabled === true;
     const status = String(file.status ?? "").toLowerCase();
-    const message = str(file.status_message ?? file.statusMessage);
+    const message = readableMessage(str(file.status_message ?? file.statusMessage));
     const cooldowns = file.model_cooldowns ?? file.modelCooldowns;
     const cooling = !disabled && ((isObj(cooldowns) && Object.keys(cooldowns).length > 0) || status === "cooling" || status === "cooldown");
     const reauth = !disabled && (status === "reauth" || status === "expired" || /re-?auth|invalid_grant/i.test(message ?? ""));
@@ -259,5 +282,62 @@ export class CpaService {
     await this.management("/credentials/status", revision, "PATCH", body);
     this.quotas.delete(`cpa:${authIndex || accountId}`);
     return action === "pause" ? "Account paused." : "Account resumed.";
+  }
+
+  /** Spends one provider reset credit on a credential. Confirmation happens in the UI; the request id makes retries idempotent. */
+  async reset(accountRef: string, optionId: string, requestId: string): Promise<string> {
+    if (this.resetting.has(accountRef)) throw new Error("Another request for this account is still running.");
+    this.resetting.add(accountRef);
+    try {
+      if (!(await this.ensureAuth())) throw new Error("Sign in to CLIProxyAPI first.");
+      const target = await this.target();
+      const revision = target.remote ? target.revision : null;
+      const credentials = await this.management("/credentials", revision);
+      const file = (Array.isArray(credentials.files) ? credentials.files : []).filter(isObj).find((f) => String(f.name) === accountRef);
+      if (!file) throw new Error("The credential is no longer on the server.");
+      const authIndex = String(file.auth_index ?? file.authIndex ?? "");
+      if (!authIndex) throw new Error("This credential has no auth index.");
+      if (file.disabled === true) throw new Error("Resume this account before using a reset.");
+      const key = `cpa:${authIndex}`;
+      const option = this.quotas.get(key)?.options.find((o) => o.id === optionId);
+      if (!option) throw new Error("This reset is no longer available. Refresh and try again.");
+
+      let summary: string;
+      if (option.kind === "claude") {
+        const header = { Authorization: "Bearer $TOKEN$", Accept: "application/json", "Content-Type": "application/json",
+          "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-cli/2.1.321 (external, cli)" };
+        let org = option.orgId ?? null;
+        if (!org) {
+          const profile = await this.apiGet(authIndex, "https://api.anthropic.com/api/oauth/profile", header, revision);
+          const uuid = isObj(profile.organization) ? str(profile.organization.uuid) : null;
+          org = uuid ? uuid.toLowerCase() : null;
+        }
+        if (!org || !/^[0-9a-f-]{8,64}$/.test(org)) throw new Error("The Claude organization could not be determined.");
+        const { code, json } = await this.apiCall(authIndex, "POST", `https://api.anthropic.com/api/organizations/${org}/reset_rate_limits`, header, revision,
+          JSON.stringify({ program: "cedar_ember", grant_id: option.grantId, request_id: requestId }), 25_000);
+        if (code === 429) throw new Error("Anthropic rate-limited the request. Try again later.");
+        if (code === 401 || code === 403) throw new Error("Anthropic rejected the login for this credential.");
+        if (code < 200 || code >= 300) throw new Error(`The reset failed (HTTP ${code}).`);
+        const result = String(json?.result ?? "").toLowerCase();
+        if (result === "reset") summary = `${option.title} applied.`;
+        else if (result === "already_used") summary = "This reset was already redeemed.";
+        else throw new Error(`The reset returned "${result || "unknown"}".`);
+      } else {
+        const accountId = str(file.account_id ?? file.accountId ?? file.chatgpt_account_id);
+        const header: Record<string, string> = { Authorization: "Bearer $TOKEN$", Accept: "application/json", "Content-Type": "application/json", "User-Agent": "codex-tui",
+          "OpenAI-Beta": "codex-1", Originator: "Codex Desktop", ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}) };
+        // Re-read the credit list so the earliest-expiring credit is the one spent.
+        const fresh = await this.apiGet(authIndex, "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", header, revision).catch(() => null);
+        const creditId = (fresh ? parseCodexReset(fresh)?.creditId : null) ?? option.creditId ?? null;
+        const { code, json } = await this.apiCall(authIndex, "POST", "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume", header, revision,
+          JSON.stringify({ redeem_request_id: requestId, ...(creditId ? { credit_id: creditId } : {}) }), 25_000);
+        if (code < 200 || code >= 300) throw new Error(`The reset failed (HTTP ${code}).`);
+        const windows = num(json?.windows_reset ?? json?.windowsReset);
+        summary = windows === null ? "Codex reset credit used." : `Reset ${windows} quota window${windows === 1 ? "" : "s"}.`;
+      }
+      this.quotas.delete(key);
+      try { await this.management("/routing/cooldown/reset", revision, "POST", { auth_index: authIndex }); } catch { /* the credential may not be cooling */ }
+      return summary;
+    } finally { this.resetting.delete(accountRef); }
   }
 }

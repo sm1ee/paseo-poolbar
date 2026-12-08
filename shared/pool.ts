@@ -15,6 +15,15 @@ export type PoolWindow = z.output<typeof poolWindowSchema>;
 export const poolStatuses = ["ok", "paused", "cooling", "reauth", "limited", "error"] as const;
 export type PoolStatus = (typeof poolStatuses)[number];
 
+export const resetOptionSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  detail: z.string(),
+  count: z.number().int().positive(),
+  expiresAt: z.string().nullable(),
+});
+export type ResetOptionView = z.output<typeof resetOptionSchema>;
+
 export const poolAccountSchema = z.object({
   id: z.string(),
   source: z.enum(sourceKinds),
@@ -27,6 +36,7 @@ export const poolAccountSchema = z.object({
   statusDetail: z.string().nullable(),
   windows: z.array(poolWindowSchema),
   resetCredits: z.number().int().nonnegative().nullable(),
+  resetOptions: z.array(resetOptionSchema).optional(),
   /** Codex credit balance paid out once a quota window is exhausted; null or absent when unknown. */
   creditBalance: z.number().nonnegative().nullable().optional(),
   /** codex-lb account id, or CLIProxyAPI credential name; used to address the account in actions. */
@@ -78,6 +88,17 @@ export const cpaForgetRpc = defineRpc({
   output: poolSnapshotSchema,
 });
 
+export const cpaResetRpc = defineRpc({
+  name: "pool.cpa-reset",
+  input: z.object({
+    accountId: z.string().min(1).max(512),
+    optionId: z.string().min(1).max(256),
+    /** Reused when a lost response is retried so the provider can de-duplicate the redemption. */
+    requestId: z.string().regex(/^[A-Za-z0-9-]{8,64}$/),
+  }),
+  output: z.object({ ok: z.boolean(), message: z.string(), snapshot: poolSnapshotSchema }),
+});
+
 export const cpaActionRpc = defineRpc({
   name: "pool.cpa-action",
   input: z.object({
@@ -112,13 +133,79 @@ const leftFromUsed = (used: unknown) => { const n = num(used); return n === null
 const durationLabel = (seconds: number | null, fallback: string) =>
   seconds === 18_000 ? "5h" : seconds === 604_800 ? "Weekly" : seconds === 86_400 ? "Daily" : fallback;
 
-export interface ParsedQuota { windows: PoolWindow[]; plan: string | null; resetCredits: number | null; creditBalance: number | null }
+/** Server-side reset option; the extra fields never reach the client. */
+export interface ResetOption extends ResetOptionView {
+  kind: "claude" | "codex";
+  grantId?: string;
+  creditId?: string | null;
+  orgId?: string | null;
+}
+export const publicResetOptions = (options: ResetOption[]): ResetOptionView[] =>
+  options.map(({ id, title, detail, count, expiresAt }) => ({ id, title, detail, count, expiresAt }));
+
+const bool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : v === "true" ? true : v === "false" ? false : null);
+
+/** Claude "cedar_ember" grants that can be spent right now, grouped by what they clear. */
+export function parseClaudeResets(block: unknown, orgId: string | null, now = Date.now()): ResetOption[] {
+  if (!isObj(block) || bool(block.eligible) !== true) return [];
+  const cooldown = toIso(block.cooldown_until ?? block.cooldownUntil);
+  if (cooldown && Date.parse(cooldown) > now) return [];
+  const atLimit = bool(block.at_limit ?? block.atLimit) ?? false;
+  const nextId = String(block.next_grant_id ?? block.nextGrantId ?? "");
+  const usable: { id: string; left: number; ends: number | null; title: string; detail: string; rank: number }[] = [];
+  for (const raw of Array.isArray(block.grants) ? block.grants : []) {
+    if (!isObj(raw)) continue;
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    const left = num(raw.resets_left ?? raw.resetsLeft);
+    if (!id || left === null || left <= 0 || bool(raw.paused) === true || bool(raw.usable_now ?? raw.usableNow) !== true) continue;
+    if ((bool(raw.use_requires_limit ?? raw.useRequiresLimit) ?? true) && !atLimit) continue;
+    const starts = toIso(raw.starts_at ?? raw.startsAt);
+    if (starts && Date.parse(starts) > now) continue;
+    const endsIso = toIso(raw.ends_at ?? raw.endsAt);
+    const ends = endsIso ? Date.parse(endsIso) : null;
+    if (ends !== null && ends <= now) continue;
+    const clears = (Array.isArray(raw.clears) ? raw.clears : []).map((c) => String(c).toLowerCase());
+    const weekly = clears.includes("seven_day"), fable = clears.includes("seven_day_overage_included"), session = clears.includes("five_hour");
+    const [title, detail, rank]: [string, string, number] = weekly && fable ? ["Reset Full", "Clears Weekly + Fable / Mythos limits", 0]
+      : weekly ? ["Reset Weekly", session ? "Clears 5h + Weekly limits" : "Clears Weekly limit", 1]
+      : fable ? ["Reset Fable", "Clears Fable / Mythos cap", 2]
+      : session ? ["Reset 5h", "Clears 5h session limit", 3]
+      : ["Reset Quota", typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : "Resets active rate limit", 4];
+    usable.push({ id, left: Math.trunc(left), ends, title, detail, rank });
+  }
+  usable.sort((a, b) => a.rank - b.rank || Number(b.id === nextId) - Number(a.id === nextId) || (a.ends ?? Infinity) - (b.ends ?? Infinity) || a.id.localeCompare(b.id));
+  const groups = new Map<string, typeof usable>();
+  for (const grant of usable) groups.set(grant.title, [...(groups.get(grant.title) ?? []), grant]);
+  return [...groups.values()].map((list) => {
+    const first = list[0];
+    const earliest = list.map((g) => g.ends).filter((v): v is number => v !== null).sort((a, b) => a - b)[0];
+    return { id: `claude:${first.id}`, kind: "claude" as const, grantId: first.id, orgId, title: first.title, detail: first.detail,
+      count: list.reduce((n, g) => n + g.left, 0), expiresAt: earliest === undefined ? null : new Date(earliest).toISOString() };
+  });
+}
+
+/** The earliest-expiring available ChatGPT / Codex rate-limit reset credit. */
+export function parseCodexReset(payload: unknown, now = Date.now()): ResetOption | null {
+  if (!isObj(payload)) return null;
+  const list = payload.credits ?? payload.items;
+  const items = (Array.isArray(list) ? list : []).filter(isObj).filter((i) => String(i.status ?? "available").toLowerCase() === "available")
+    .map((i) => ({ id: String(i.credit_id ?? i.creditId ?? i.id ?? "").trim() || null, at: toIso(i.expires_at ?? i.expiresAt) }))
+    .filter((i) => !i.at || Date.parse(i.at) > now)
+    .sort((a, b) => (a.at ? Date.parse(a.at) : Infinity) - (b.at ? Date.parse(b.at) : Infinity));
+  const count = num(payload.applicable_available_count ?? payload.applicableAvailableCount ?? payload.available_count ?? payload.availableCount) ?? items.length;
+  if (count <= 0) return null;
+  return { id: "codex", kind: "codex", creditId: items[0]?.id ?? null, title: "Reset Quota", detail: "Uses 1 ChatGPT / Codex rate-limit reset credit",
+    count: Math.trunc(count), expiresAt: items[0]?.at ?? null };
+}
+
+export interface ParsedQuota { windows: PoolWindow[]; plan: string | null; resetCredits: number | null; creditBalance: number | null; resetOptions: ResetOption[] }
 
 export function parseQuota(provider: string, json: Json, now = Date.now()): ParsedQuota {
   const rows: PoolWindow[] = [];
   let plan: string | null = null;
   let resetCredits: number | null = null;
   let creditBalance: number | null = null;
+  let resetOptions: ResetOption[] = [];
   const p = provider.toLowerCase();
   const push = (w: PoolWindow) => { if (w.remaining !== null || w.resetsAt !== null) rows.push(w); };
 
@@ -150,6 +237,9 @@ export function parseQuota(provider: string, json: Json, now = Date.now()): Pars
     if (isObj(profile) && isObj(profile.account)) {
       plan = profile.account.has_claude_max ? "Max" : profile.account.has_claude_pro ? "Pro" : null;
     }
+    const orgUuid = isObj(profile) && isObj(profile.organization) && typeof profile.organization.uuid === "string" ? profile.organization.uuid.trim().toLowerCase() : null;
+    resetOptions = parseClaudeResets(json.cedar_ember, orgUuid || null, now);
+    if (resetOptions.length) resetCredits = resetOptions.reduce((n, o) => n + o.count, 0);
   } else if (p === "codex" || p === "openai") {
     const limits = (value: unknown, prefix = "") => {
       if (!isObj(value)) return;
@@ -181,6 +271,8 @@ export function parseQuota(provider: string, json: Json, now = Date.now()): Pars
       const count = num(credits.available_count ?? credits.availableCount ?? credits.count) ?? (Array.isArray(list) ? list.length : null);
       if (count !== null) resetCredits = Math.max(0, Math.trunc(count));
     }
+    const option = parseCodexReset(credits, now);
+    if (option) { resetOptions = [option]; resetCredits = option.count; }
   } else if (p === "copilot") {
     const snapshots = json.quota_snapshots;
     if (isObj(snapshots)) {
@@ -234,7 +326,7 @@ export function parseQuota(provider: string, json: Json, now = Date.now()): Pars
       }
     }
   }
-  return { windows: rows, plan, resetCredits, creditBalance };
+  return { windows: rows, plan, resetCredits, creditBalance, resetOptions };
 }
 
 const CORE = /^(5h|Weekly|Daily|Monthly|Primary|Secondary|Premium|Quota)$/;

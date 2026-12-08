@@ -4,7 +4,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import { ScrollView, Text, TextInput, View } from "react-native";
-import { cpaActionRpc, cpaForgetRpc, cpaLoginRpc, lowestWindow, providerName, worstFirst, type PoolAccount, type PoolSource } from "../shared/pool";
+import { cpaActionRpc, cpaForgetRpc, cpaLoginRpc, cpaResetRpc, lowestWindow, providerName, worstFirst, type PoolAccount, type PoolSource } from "../shared/pool";
 import { ageLabel } from "../shared/quota";
 import { Button, QuotaBar } from "./components";
 import { usePoolSnapshot, type PoolData } from "./pool-data";
@@ -69,6 +69,9 @@ function AccountCard({ account, theme, now, compact, hidden, index, onManage, da
   account: PoolAccount; theme: PluginTheme; now: number; compact: boolean; hidden: boolean; index: number; onManage: () => void; data: PoolData;
 }) {
   const act = useRpc(cpaActionRpc);
+  const reset = useRpc(cpaResetRpc);
+  // The request id survives a failed attempt, so retrying a lost response cannot spend a second credit.
+  const [pending, setPending] = useState<{ optionId: string; requestId: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   async function run(action: "pause" | "resume" | "reset-cooldown") {
@@ -77,7 +80,19 @@ function AccountCard({ account, theme, now, compact, hidden, index, onManage, da
     catch { setMessage("Could not complete the request."); }
     finally { setBusy(false); }
   }
+  async function redeem() {
+    if (!pending) return;
+    setBusy(true); setMessage(null);
+    try {
+      const result = await reset({ accountId: account.ref!, ...pending });
+      data.setSnapshot(result.snapshot); setMessage(result.message);
+      if (result.ok) setPending(null);
+    } catch { setMessage("Could not confirm the reset. Retry to reuse the same request."); }
+    finally { setBusy(false); }
+  }
   const isCpa = account.source === "cpa" && account.ref;
+  const options = isCpa && account.status !== "paused" ? account.resetOptions ?? [] : [];
+  const chosen = pending ? options.find((o) => o.id === pending.optionId) ?? null : null;
   return <View style={{ backgroundColor: theme.colors.surface1, padding: compact ? 14 : 18, borderRadius: 12, gap: 14 }}>
     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
       <View style={{ flex: 1, gap: 3 }}>
@@ -106,6 +121,19 @@ function AccountCard({ account, theme, now, compact, hidden, index, onManage, da
         {isCpa && (account.status === "cooling" || account.status === "error") ?<Button theme={theme} secondary disabled={busy} onPress={() => void run("reset-cooldown")}>Reset cooldown</Button> : null}
       </View>
     </View>
+    {options.length ? <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+      {options.map((o) => <Button key={o.id} theme={theme} secondary disabled={busy}
+        onPress={() => { setMessage(null); setPending({ optionId: o.id, requestId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}` }); }}>
+        {`↺ ${o.title} (${o.count})`}</Button>)}
+    </View> : null}
+    {chosen ? <View style={{ gap: 8, padding: 12, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>{chosen.title}: {chosen.detail}</Text>
+      <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>This spends a reset credit and cannot be undone.</Text>
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        <Button theme={theme} disabled={busy} onPress={() => void redeem()}>{busy ? "Using…" : "Confirm reset"}</Button>
+        <Button theme={theme} secondary disabled={busy} onPress={() => { setPending(null); setMessage(null); }}>Cancel</Button>
+      </View>
+    </View> : null}
     {message ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{message}</Text> : null}
   </View>;
 }
