@@ -37,6 +37,10 @@ export const poolAccountSchema = z.object({
   windows: z.array(poolWindowSchema),
   resetCredits: z.number().int().nonnegative().nullable(),
   resetOptions: z.array(resetOptionSchema).optional(),
+  /** Requests / tokens the source routed through this account in the selected period. */
+  usage: z.object({ requests: z.number().int().nonnegative(), failures: z.number().int().nonnegative(), tokens: z.number().nonnegative() }).nullable().optional(),
+  /** Free-form balance text, e.g. "120 / 500 credits" for a workspace spend limit. */
+  balanceLabel: z.string().nullable().optional(),
   /** Codex credit balance paid out once a quota window is exhausted; null or absent when unknown. */
   creditBalance: z.number().nonnegative().nullable().optional(),
   /** codex-lb account id, or CLIProxyAPI credential name; used to address the account in actions. */
@@ -54,6 +58,10 @@ export const poolSourceSchema = z.object({
   version: z.string().nullable(),
   url: z.string().nullable(),
   accountCount: z.number().int().nonnegative(),
+  overview: z.object({
+    requests: z.number().nonnegative(), tokens: z.number().nonnegative(), failures: z.number().nonnegative(),
+    cost: z.number().nullable(), timeline: z.array(z.object({ t: z.string(), v: z.number() })),
+  }).nullable().optional(),
 });
 export type PoolSource = z.output<typeof poolSourceSchema>;
 
@@ -198,7 +206,7 @@ export function parseCodexReset(payload: unknown, now = Date.now()): ResetOption
     count: Math.trunc(count), expiresAt: items[0]?.at ?? null };
 }
 
-export interface ParsedQuota { windows: PoolWindow[]; plan: string | null; resetCredits: number | null; creditBalance: number | null; resetOptions: ResetOption[] }
+export interface ParsedQuota { windows: PoolWindow[]; plan: string | null; resetCredits: number | null; creditBalance: number | null; resetOptions: ResetOption[]; balanceLabel: string | null }
 
 export function parseQuota(provider: string, json: Json, now = Date.now()): ParsedQuota {
   const rows: PoolWindow[] = [];
@@ -206,6 +214,7 @@ export function parseQuota(provider: string, json: Json, now = Date.now()): Pars
   let resetCredits: number | null = null;
   let creditBalance: number | null = null;
   let resetOptions: ResetOption[] = [];
+  let balanceLabel: string | null = null;
   const p = provider.toLowerCase();
   const push = (w: PoolWindow) => { if (w.remaining !== null || w.resetsAt !== null) rows.push(w); };
 
@@ -260,6 +269,19 @@ export function parseQuota(provider: string, json: Json, now = Date.now()): Pars
     if (Array.isArray(additional)) for (const e of additional) if (isObj(e)) limits(e.rate_limit ?? e.rateLimit, `${String(e.limit_name ?? e.limitName ?? "Additional")} `);
     const planType = json.plan_type ?? json.planType;
     if (typeof planType === "string") plan = planType;
+    // Workspace (business) seats can carry a monthly credit cap.
+    const spendControl = json.spend_control ?? json.spendControl;
+    const limit = isObj(spendControl) ? spendControl.individual_limit ?? spendControl.individualLimit : null;
+    if (isObj(limit)) {
+      const reset = toIso(limit.reset_at ?? limit.resetAt);
+      const pct = num(limit.remaining_percent ?? limit.remainingPercent);
+      const minutes = reset ? Math.round((Date.parse(reset) - new Date(new Date(reset).setUTCMonth(new Date(reset).getUTCMonth() - 1)).getTime()) / 60_000) : null;
+      push({ label: "Monthly", remaining: pct === null ? null : clamp(pct), resetsAt: reset, minutes });
+      const used = num(limit.used), cap = num(limit.limit);
+      if (String(limit.unit ?? "credit") === "credit" && used !== null && cap !== null) {
+        balanceLabel = `${Math.round(used).toLocaleString("en-US")} / ${Math.round(cap).toLocaleString("en-US")} credits`;
+      }
+    }
     const spend = json.credits;
     if (isObj(spend) && spend.unlimited !== true) {
       const balance = num(spend.balance);
@@ -326,7 +348,7 @@ export function parseQuota(provider: string, json: Json, now = Date.now()): Pars
       }
     }
   }
-  return { windows: rows, plan, resetCredits, creditBalance, resetOptions };
+  return { windows: rows, plan, resetCredits, creditBalance, resetOptions, balanceLabel };
 }
 
 const CORE = /^(5h|Weekly|Daily|Monthly|Primary|Secondary|Premium|Quota)$/;
@@ -335,6 +357,71 @@ export function coreWindows(account: Pick<PoolAccount, "windows">): PoolWindow[]
   const core = account.windows.filter((w) => CORE.test(w.label));
   return core.length ? core : account.windows;
 }
+const shortDuration = (seconds: number) => {
+  const m = Math.max(1, Math.round(seconds / 60));
+  return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 1440)}d ${Math.floor(m % 1440 / 60)}h`;
+};
+
+/**
+ * Burn-rate projection for one window: when it runs out at the current rate, or how much will be left at reset.
+ * Null when the window has no duration/reset or too little time has elapsed to judge.
+ */
+export function paceText(window: Pick<PoolWindow, "remaining" | "resetsAt" | "minutes">, now = Date.now()): string | null {
+  if (window.remaining === null || !window.resetsAt || !window.minutes || window.minutes <= 0) return null;
+  const duration = window.minutes * 60, until = (Date.parse(window.resetsAt) - now) / 1000;
+  if (!(until > 0) || until >= duration) return null;
+  const remaining = clamp(window.remaining);
+  if (remaining <= 0.1) return "Empty until reset";
+  const elapsed = duration - until, used = 100 - remaining;
+  if (elapsed < Math.max(300, duration * 0.05)) return null;
+  if (used <= 0.1) return "Unused";
+  const rate = used / elapsed, runway = remaining / rate;
+  if (runway < until - 60) return `Runs out in ${shortDuration(runway)}`;
+  const reserve = Math.round(remaining - rate * until);
+  return reserve >= 5 ? `${reserve}% in reserve` : "On pace";
+}
+
+/**
+ * Claude rate-limit headers that CLIProxyAPI captured from proxied traffic (credential `quota` / `model_quotas`).
+ * They cost no upstream request, so they back up the live usage call when Anthropic rate-limits it.
+ */
+export function parseEmbeddedQuota(file: Record<string, unknown>, now = Date.now()): PoolWindow[] {
+  const entries: { at: number; signals: Record<string, string> }[] = [];
+  const add = (raw: unknown) => {
+    if (!isObj(raw) || !isObj(raw.signals)) return;
+    const signals: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.signals)) {
+      if (typeof v === "string") signals[k.toLowerCase()] = v;
+      else if (num(v) !== null) signals[k.toLowerCase()] = String(num(v));
+    }
+    if (!Object.keys(signals).length) return;
+    const at = toIso(raw.observed_at ?? raw.observedAt);
+    entries.push({ at: at ? Date.parse(at) : 0, signals });
+  };
+  add(file.quota);
+  const models = file.model_quotas ?? file.modelQuotas;
+  if (isObj(models)) for (const value of Object.values(models)) add(value);
+  const best = new Map<string, { at: number; window: PoolWindow }>();
+  const specs = [["5h", "5h", 300], ["7d", "Weekly", 10080], ["7d_oi", "Fable / Mythos", 10080]] as const;
+  for (const entry of entries) {
+    for (const [prefix, label, minutes] of specs) {
+      const base = `anthropic-ratelimit-unified-${prefix}-`;
+      const util = entry.signals[`${base}utilization`], status = entry.signals[`${base}status`]?.toLowerCase();
+      if (util === undefined && status === undefined) continue;
+      const reset = toIso(entry.signals[`${base}reset`]);
+      let remaining: number;
+      if (reset && Date.parse(reset) <= now) remaining = 100;
+      else if (num(util) !== null) { const u = num(util)!; remaining = clamp(100 - (u <= 1 ? u * 100 : u)); }
+      else if (status === "rejected") remaining = 0;
+      else continue;
+      const window = { label, remaining, resetsAt: reset && Date.parse(reset) > now ? reset : null, minutes };
+      const prev = best.get(label);
+      if (!prev || entry.at > prev.at || (entry.at === prev.at && remaining < (prev.window.remaining ?? 100))) best.set(label, { at: entry.at, window });
+    }
+  }
+  return specs.map(([, label]) => best.get(label)?.window).filter((w): w is PoolWindow => !!w);
+}
+
 /** Drops a local-CLI account that a pooled source already reports for the same provider and identity. */
 export function dedupeAccounts(accounts: PoolAccount[]): PoolAccount[] {
   const pooled = new Set(accounts.filter((a) => a.source !== "direct").map((a) => `${a.provider}:${a.name.trim().toLowerCase()}`));

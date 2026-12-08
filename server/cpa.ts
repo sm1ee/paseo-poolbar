@@ -1,7 +1,10 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { ApiError, LBClient, normalizeServerUrl } from "./api";
 import { credentialStore, type CredentialStore } from "./credentials";
-import { normalizeProvider, num, parseQuota, parseCodexReset, publicResetOptions, type ParsedQuota, type PoolAccount, type PoolSource, type PoolStatus, type ResetOption } from "../shared/pool";
+import { normalizeProvider, num, parseEmbeddedQuota, parseQuota, toIso, parseCodexReset, publicResetOptions, type ParsedQuota, type PoolAccount, type PoolSource, type PoolStatus, type ResetOption } from "../shared/pool";
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -21,11 +24,62 @@ export function readableMessage(raw: string | null): string | null {
   } catch { return raw.slice(0, 240); }
 }
 
+/** CLIProxyAPI hashes the password slowly (about 12 s on a small host, longer after failures). */
+const LOGIN_TIMEOUT_MS = 60_000;
 const QUOTA_BATCH = 4;
 const QUOTA_TTL_MS = 5 * 60_000;
 const BACKOFF_MS = 10 * 60_000;
+/** Anthropic rate-limits usage probes per server IP, so one 429 pauses every Claude probe. */
+const CLAUDE_BACKOFF_MS = 3 * 60_000;
+const CLAUDE_SPACING_MS = 350;
+const STATS_TTL_MS = 5 * 60_000;
+const STATS_RETRY_MS = 2 * 60_000;
+const STATS_TIMEOUT_MS = 90_000;
+const STATS_WAIT_MS = 1_500;
+const CACHE_MAX_AGE_MS = 6 * 60 * 60_000;
+const PERIOD_SECONDS = { "1d": 86_400, "7d": 604_800, "30d": 2_592_000 } as const;
+export type Period = keyof typeof PERIOD_SECONDS;
 
-interface Quota { at: number; account: Pick<PoolAccount, "windows" | "plan" | "resetCredits" | "creditBalance">; options: ResetOption[] }
+type QuotaFields = Pick<PoolAccount, "windows" | "plan" | "resetCredits" | "creditBalance" | "balanceLabel">;
+interface Quota { at: number; account: QuotaFields; options: ResetOption[] }
+interface Usage { requests: number; failures: number; tokens: number }
+interface Stats { key: string; at: number; byAuth: Map<string, Usage>; overview: NonNullable<PoolSource["overview"]> | null }
+
+export function defaultCachePath(): string {
+  return join(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"), "plugin-data", "poolbar", "cpa-quota-cache.json");
+}
+
+/** Per-credential request counts from `get_usage_analysis`, keyed by auth index. */
+export function parseUsageAnalysis(data: unknown): Map<string, Usage> {
+  const out = new Map<string, Usage>();
+  const list = isObj(data) && Array.isArray(data.upstreams) ? data.upstreams : [];
+  for (const row of list) {
+    if (!isObj(row) || typeof row.key !== "string" || !row.key.startsWith("auth:")) continue;
+    const requests = num(row.requests);
+    if (requests === null) continue;
+    out.set(row.key.slice(5), { requests: Math.max(0, Math.trunc(requests)), failures: Math.max(0, Math.trunc(num(row.failures) ?? 0)), tokens: Math.max(0, num(row.tokens) ?? 0) });
+  }
+  return out;
+}
+
+/** Totals and token timeline from `get_usage_overview`. */
+export function parseUsageOverview(data: unknown): NonNullable<PoolSource["overview"]> | null {
+  if (!isObj(data)) return null;
+  const requests = num(data.totalRequests), tokens = num(data.totalTokens);
+  if (requests === null || tokens === null) return null;
+  const timeline: { t: string; v: number }[] = [];
+  for (const row of Array.isArray(data.timeline) ? data.timeline : []) {
+    if (!isObj(row)) continue;
+    const v = num(row.tokens);
+    let t: string | null = null;
+    if (typeof row.hour === "string") {
+      const m = /^(\d{4})-(\d{2})-(\d{2})(?:-(\d{2})-(\d{2}))?$/.exec(row.hour);
+      t = m ? new Date(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 0, m[5] ? +m[5] : 0).toISOString() : toIso(row.hour);
+    } else t = toIso(row.timestamp ?? row.time);
+    if (t && v !== null) timeline.push({ t, v });
+  }
+  return { requests, tokens, failures: num(data.failureCount) ?? 0, cost: num(data.estimatedCost), timeline };
+}
 interface Failure { until: number; message: string }
 
 export class CpaService {
@@ -36,12 +90,19 @@ export class CpaService {
   private quotas = new Map<string, Quota>();
   private failures = new Map<string, Failure>();
   private resetting = new Set<string>();
+  private claudeBackoffUntil = 0;
+  private stats: Stats | null = null;
+  private statsInFlight: Promise<void> | null = null;
+  private statsFailedAt = 0;
+  private cacheLoaded = false;
+  private cacheWrite: Promise<void> = Promise.resolve();
   private suppressAutoLogin = false;
   private lastLoginError: string | null = null;
   hasSavedLogin = false;
 
   constructor(private readonly credentials: CredentialStore = credentialStore("sh.paseo.poolbar.cpa-login"),
-    private readonly createClient = (url: string) => new LBClient(url, fetch, { label: "CLIProxyAPI", headers: { "X-ECPA-Client": "webui" } })) {}
+    private readonly createClient = (url: string) => new LBClient(url, fetch, { label: "CLIProxyAPI", headers: { "X-ECPA-Client": "webui" } }),
+    private readonly cachePath: string | null = defaultCachePath(), private readonly sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))) {}
 
   get canSaveLogin(): boolean { return this.credentials.kind !== "none"; }
   get loginError(): string | null { return this.lastLoginError; }
@@ -61,6 +122,7 @@ export class CpaService {
   stop(): void {
     this.client?.stop(); this.client = null; this.url = null; this.connection = null; this.version = null;
     this.quotas.clear(); this.failures.clear(); this.lastLoginError = null;
+    this.stats = null; this.statsInFlight = null; this.statsFailedAt = 0; this.claudeBackoffUntil = 0; this.cacheLoaded = false;
   }
 
   async login(password: string, remember: boolean): Promise<{ ok: boolean; error: string | null }> {
@@ -70,7 +132,7 @@ export class CpaService {
       const status = await client.request("/api/auth/status", authStatusSchema);
       this.version = status.version ?? client.version;
       if (status.authRequired !== false) {
-        const result = await client.request("/api/auth/login", loginSchema, { password, remember: true });
+        const result = await client.request("/api/auth/login", loginSchema, { password, remember: true }, "POST", LOGIN_TIMEOUT_MS);
         if (result.ok !== true) return { ok: false, error: result.error ?? "Invalid password." };
       }
       this.suppressAutoLogin = false; this.lastLoginError = null;
@@ -102,7 +164,7 @@ export class CpaService {
     try { stored = await this.credentials.read(this.url!); } catch { this.lastLoginError = "The saved CLIProxyAPI login could not be read."; }
     this.hasSavedLogin = stored !== null;
     if (!stored) return false;
-    const result = await client.request("/api/auth/login", loginSchema, { password: stored.password, remember: true }).catch(() => null);
+    const result = await client.request("/api/auth/login", loginSchema, { password: stored.password, remember: true }, "POST", LOGIN_TIMEOUT_MS).catch(() => null);
     if (result?.ok === true) return true;
     this.suppressAutoLogin = true;
     this.lastLoginError = "Saved CLIProxyAPI login failed. Enter the password again.";
@@ -161,6 +223,16 @@ export class CpaService {
       const parsed = parseQuota("plugin", json);
       return parsed.windows.length ? parsed : null;
     }
+    if (provider === "gemini" || provider === "antigravity") {
+      // Google Cloud Code quota summary; CLIProxyAPI substitutes the stored OAuth token for $TOKEN$.
+      let last = 0;
+      for (const endpoint of ["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]) {
+        const { code, json } = await this.apiCall(authIndex, "POST", endpoint, { ...base, "Content-Type": "application/json" }, revision, "{}").catch(() => ({ code: 0, json: null }));
+        last = code;
+        if (code >= 200 && code < 300 && json) { const parsed = parseQuota(provider, json); return parsed.windows.length ? parsed : null; }
+      }
+      throw new Error(`Quota request returned HTTP ${last}.`);
+    }
     let url: string; let header: Record<string, string> = base;
     switch (provider) {
       case "claude": url = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"; header = { ...base, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-cli/2.1.321 (external, cli)" }; break;
@@ -183,7 +255,7 @@ export class CpaService {
     return parsed.windows.length ? parsed : null;
   }
 
-  async load(refresh: boolean): Promise<{ source: PoolSource; accounts: PoolAccount[] }> {
+  async load(refresh: boolean, period: Period = "7d"): Promise<{ source: PoolSource; accounts: PoolAccount[] }> {
     const name = "CLIProxyAPI";
     const base = { id: "cpa", kind: "cpa" as const, name, url: this.url, version: this.version, accountCount: 0 };
     if (!this.url) return { source: { ...base, state: "disabled", detail: null }, accounts: [] };
@@ -201,39 +273,69 @@ export class CpaService {
         return fname.endsWith(".json") && (source === "" || source === "file") && f.runtime_only !== true && f.runtimeOnly !== true && !kinds.includes("apikey");
       });
       const accounts: PoolAccount[] = files.map((file, index) => this.account(file, index));
+      await this.loadCache();
+      const statsKey = `${target.revision}|${period}`;
+      this.startStats(statsKey, target.revision, period);
       const now = Date.now();
-      const need = accounts.filter((a) => a.status !== "paused" && a.ref && (this.failures.get(a.id)?.until ?? 0) <= now && (!this.quotas.has(a.id) || now - this.quotas.get(a.id)!.at >= (refresh ? 30_000 : QUOTA_TTL_MS)));
-      const byRef = new Map(files.map((f, i) => [accounts[i].id, f]));
-      for (let offset = 0; offset < need.length; offset += QUOTA_BATCH) {
-        await Promise.all(need.slice(offset, offset + QUOTA_BATCH).map(async (account) => {
-          const file = byRef.get(account.id)!;
-          const authIndex = String(file.auth_index ?? file.authIndex ?? "");
-          if (!authIndex) return;
-          try {
-            const quota = await this.fetchQuota(account.provider, str(file.account_id ?? file.accountId ?? file.chatgpt_account_id),
-              authIndex, str(file.quota_plugin ?? file.quotaPlugin), revision);
-            if (quota) {
-              const { windows, plan, resetCredits, creditBalance, resetOptions } = quota;
-              this.quotas.set(account.id, { at: Date.now(), account: { windows, plan, resetCredits, creditBalance }, options: resetOptions });
-              this.failures.delete(account.id);
-            }
-          } catch (error) {
-            const message = error instanceof Error ? error.message : "Quota request failed.";
-            const limited = /HTTP 429/.test(message);
-            this.failures.set(account.id, { until: Date.now() + (limited ? BACKOFF_MS : QUOTA_TTL_MS), message: limited ? "Provider rate-limited the usage check; retrying later." : message });
+      const byId = new Map(files.map((f, i) => [accounts[i].id, f]));
+      const due = (a: PoolAccount) => a.status !== "paused" && (this.failures.get(a.id)?.until ?? 0) <= now
+        && (!this.quotas.has(a.id) || now - this.quotas.get(a.id)!.at >= (refresh ? 30_000 : QUOTA_TTL_MS));
+      const probe = async (account: PoolAccount): Promise<"ok" | "limited" | "failed"> => {
+        const file = byId.get(account.id)!;
+        const authIndex = String(file.auth_index ?? file.authIndex ?? "");
+        if (!authIndex) return "failed";
+        try {
+          const quota = await this.fetchQuota(account.provider, str(file.account_id ?? file.accountId ?? file.chatgpt_account_id),
+            authIndex, str(file.quota_plugin ?? file.quotaPlugin), revision);
+          if (quota) {
+            const { windows, plan, resetCredits, creditBalance, resetOptions, balanceLabel } = quota;
+            this.quotas.set(account.id, { at: Date.now(), account: { windows, plan, resetCredits, creditBalance, balanceLabel }, options: resetOptions });
+            this.failures.delete(account.id);
           }
-        }));
+          return "ok";
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Quota request failed.";
+          const limited = /HTTP 429/.test(message);
+          this.failures.set(account.id, { until: Date.now() + (limited ? BACKOFF_MS : QUOTA_TTL_MS), message: limited ? "Provider rate-limited the usage check; retrying later." : message });
+          return limited ? "limited" : "failed";
+        }
+      };
+      const others = accounts.filter((a) => a.provider !== "claude" && due(a));
+      for (let offset = 0; offset < others.length; offset += QUOTA_BATCH) await Promise.all(others.slice(offset, offset + QUOTA_BATCH).map(probe));
+      // Claude probes run one at a time and stop at the first 429 for every account on this server.
+      if (now >= this.claudeBackoffUntil) {
+        const claude = accounts.filter((a) => a.provider === "claude" && due(a));
+        for (const [index, account] of claude.entries()) {
+          if (index > 0) await this.sleep(CLAUDE_SPACING_MS);
+          if (await probe(account) === "limited") { this.claudeBackoffUntil = Date.now() + CLAUDE_BACKOFF_MS; break; }
+        }
       }
+      this.saveCache();
+      if (this.statsInFlight && this.stats?.key !== statsKey) await Promise.race([this.statsInFlight, this.sleep(STATS_WAIT_MS)]);
+      const stats = this.stats?.key === statsKey ? this.stats : null;
       for (const account of accounts) {
+        const file = byId.get(account.id)!;
         const cached = this.quotas.get(account.id);
         const q = cached?.account;
-        if (q) { account.windows = q.windows; account.plan = q.plan ?? account.plan; account.resetCredits = q.resetCredits; account.creditBalance = q.creditBalance; }
-        if (cached?.options.length) account.resetOptions = publicResetOptions(cached.options);
+        // Headers captured from proxied traffic: fresher than a stale probe, and free when probes are rate-limited.
+        const embedded = account.provider === "claude" ? parseEmbeddedQuota(file) : [];
         const failure = this.failures.get(account.id);
-        if (failure && account.status === "ok") account.statusDetail = q ? `Showing last known quota. ${failure.message}` : failure.message;
+        if (q) {
+          account.windows = q.windows; account.plan = q.plan ?? account.plan; account.resetCredits = q.resetCredits;
+          account.creditBalance = q.creditBalance; account.balanceLabel = q.balanceLabel;
+        }
+        if (embedded.length && (!q || failure)) {
+          const merged = new Map((q?.windows ?? []).map((w) => [w.label, w]));
+          for (const w of embedded) merged.set(w.label, w);
+          account.windows = [...merged.values()];
+        }
+        if (cached?.options.length) account.resetOptions = publicResetOptions(cached.options);
+        if (failure && account.status === "ok") account.statusDetail = q || embedded.length ? `Showing last known quota. ${failure.message}` : failure.message;
+        const authIndex = String(file.auth_index ?? file.authIndex ?? "");
+        account.usage = stats?.byAuth.get(authIndex) ?? null;
       }
       for (const key of [...this.quotas.keys()]) if (!accounts.some((a) => a.id === key)) this.quotas.delete(key);
-      return { source: { ...base, state: "ok", detail: target.remote ? "Remote CPA" : null, accountCount: accounts.length }, accounts };
+      return { source: { ...base, state: "ok", detail: target.remote ? "Remote CPA" : null, accountCount: accounts.length, overview: stats?.overview ?? null }, accounts };
     } catch (error) {
       this.connection = null;
       const auth = error instanceof ApiError && error.kind === "auth";
@@ -282,6 +384,55 @@ export class CpaService {
     await this.management("/credentials/status", revision, "PATCH", body);
     this.quotas.delete(`cpa:${authIndex || accountId}`);
     return action === "pause" ? "Account paused." : "Account resumed.";
+  }
+
+  /** Usage statistics take 5-15 s on the server, so they refresh in the background and are cached per period. */
+  private startStats(key: string, revision: number, period: Period): void {
+    if (this.statsInFlight) return;
+    if (this.stats?.key === key && Date.now() - this.stats.at < STATS_TTL_MS) return;
+    if (Date.now() - this.statsFailedAt < STATS_RETRY_MS) return;
+    const end = Date.now();
+    const args = { targetRevision: revision, query: { startMs: end - PERIOD_SECONDS[period] * 1000, endMs: end,
+      bucket: period === "30d" ? "day" : "hour", timezoneOffsetMinutes: new Date(end).getTimezoneOffset() } };
+    const url = this.url;
+    this.statsInFlight = (async () => {
+      const [upstream, overview] = await Promise.all([
+        this.rpc("get_usage_analysis", args, STATS_TIMEOUT_MS).catch(() => null),
+        this.rpc("get_usage_overview", args, STATS_TIMEOUT_MS).catch(() => null),
+      ]);
+      if (url !== this.url) return;
+      if (upstream === null && overview === null) { this.statsFailedAt = Date.now(); return; }
+      this.stats = { key, at: Date.now(), byAuth: parseUsageAnalysis(upstream), overview: parseUsageOverview(overview) };
+    })().finally(() => { this.statsInFlight = null; });
+  }
+
+  /** Quotas survive a plugin reload so a restart does not re-probe every account and trip provider rate limits. */
+  private async loadCache(): Promise<void> {
+    if (this.cacheLoaded || !this.cachePath) return;
+    this.cacheLoaded = true;
+    try {
+      const raw = JSON.parse(await readFile(this.cachePath, "utf8")) as { url?: string; entries?: Record<string, Quota> };
+      if (raw.url !== this.url || !isObj(raw.entries)) return;
+      for (const [id, entry] of Object.entries(raw.entries)) {
+        if (!this.quotas.has(id) && typeof entry?.at === "number" && Date.now() - entry.at < CACHE_MAX_AGE_MS && Array.isArray(entry.account?.windows)) {
+          this.quotas.set(id, { at: entry.at, account: entry.account, options: Array.isArray(entry.options) ? entry.options : [] });
+        }
+      }
+    } catch { /* no cache yet */ }
+  }
+
+  private saveCache(): void {
+    const path = this.cachePath;
+    if (!path || !this.url) return;
+    const body = JSON.stringify({ url: this.url, entries: Object.fromEntries(this.quotas) });
+    this.cacheWrite = this.cacheWrite.then(async () => {
+      try {
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+        const tmp = `${path}.${process.pid}.tmp`;
+        await writeFile(tmp, body, { mode: 0o600 });
+        await rename(tmp, path);
+      } catch { /* the cache is an optimization */ }
+    });
   }
 
   /** Spends one provider reset credit on a credential. Confirmation happens in the UI; the request id makes retries idempotent. */

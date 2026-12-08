@@ -54,7 +54,7 @@ export class PoolService {
 
     const [lb, cpa, direct] = await Promise.all([
       values.codexLbEnabled ? this.lb.snapshot(refresh).catch((error: unknown): Error => error instanceof Error ? error : new Error("codex-lb is unavailable.")) : null,
-      cpaConfigError ? null : this.cpa.load(refresh),
+      cpaConfigError ? null : this.cpa.load(refresh, values.timeframe),
       this.direct.load({ codex: values.directCodex, claudeFile: values.directClaudeFile, claudeKeychain: values.directClaudeKeychain }),
     ]);
 

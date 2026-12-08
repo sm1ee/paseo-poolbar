@@ -4,9 +4,19 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import { ScrollView, Text, TextInput, View } from "react-native";
-import { cpaActionRpc, cpaForgetRpc, cpaLoginRpc, cpaResetRpc, lowestWindow, providerName, worstFirst, type PoolAccount, type PoolSource } from "../shared/pool";
+import { cpaActionRpc, cpaForgetRpc, cpaLoginRpc, cpaResetRpc, lowestWindow, paceText, providerName, worstFirst, type PoolAccount, type PoolSource } from "../shared/pool";
 import { ageLabel } from "../shared/quota";
 import { Button, QuotaBar } from "./components";
+
+const compactNumber = (n: number) => new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+
+function Sparkline({ points, theme }: { points: { t: string; v: number }[]; theme: PluginTheme }) {
+  const max = Math.max(...points.map((p) => p.v), 0);
+  if (points.length < 2 || max <= 0) return null;
+  return <View accessible accessibilityLabel={`Token usage over ${points.length} buckets`} style={{ flexDirection: "row", alignItems: "flex-end", height: 28, gap: 1 }}>
+    {points.map((p) => <View key={p.t} style={{ flex: 1, height: Math.max(1, (p.v / max) * 28), backgroundColor: theme.colors.accent, opacity: 0.75, borderRadius: 1 }} />)}
+  </View>;
+}
 import { usePoolSnapshot, type PoolData } from "./pool-data";
 
 const statusText: Record<PoolAccount["status"], string> = { ok: "Active", paused: "Paused", cooling: "Cooling down", reauth: "Sign-in needed", limited: "Limited", error: "Error" };
@@ -56,6 +66,14 @@ function SourceCard({ source, data, theme, onOpenCodexLb }: { source: PoolSource
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} numberOfLines={2}>
       {source.state === "ok" ? `${source.accountCount} account${source.accountCount === 1 ? "" : "s"}` : ""}{source.version ? ` · v${source.version}` : ""}{source.detail ? `${source.state === "ok" ? " · " : ""}${source.detail}` : ""}
     </Text>
+    {source.overview ? <View style={{ gap: 6 }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+        {[`${compactNumber(source.overview.requests)} req`, `${compactNumber(source.overview.tokens)} tokens`,
+          source.overview.failures ? `${compactNumber(source.overview.failures)} failed` : "",
+          source.overview.cost != null ? `$${source.overview.cost.toFixed(2)}` : ""].filter(Boolean).join(" · ")}
+      </Text>
+      <Sparkline points={source.overview.timeline} theme={theme} />
+    </View> : null}
     {source.kind === "codex-lb" && source.state !== "disabled" ? <View style={{ alignItems: "flex-start" }}>
       <Button theme={theme} secondary onPress={onOpenCodexLb}>{source.state === "sign-in" ? "Sign in" : "Open controls"}</Button></View> : null}
     {source.kind === "cpa" && source.state === "sign-in" ? <CpaLogin data={data} theme={theme} /> : null}
@@ -104,14 +122,16 @@ function AccountCard({ account, theme, now, compact, hidden, index, onManage, da
       <Text style={{ color: statusColor(account.status, theme), fontSize: 12 }}>{statusText[account.status]}</Text>
     </View>
     {account.windows.length ? <View style={{ flexDirection: compact ? "column" : "row", flexWrap: "wrap", gap: compact ? 14 : 24 }}>
-      {account.windows.map((w, i) => <QuotaBar key={`${w.label}-${i}`} theme={theme} now={now}
+      {account.windows.map((w, i) => <QuotaBar key={`${w.label}-${i}`} theme={theme} now={now} pace={paceText(w, now)}
         window={{ id: w.label, label: w.label, shortLabel: w.label, minutes: w.minutes, remaining: w.remaining, resetsAt: w.resetsAt, capacityCredits: null, remainingCredits: null }} />)}
     </View> : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{account.statusDetail ?? "No quota reported."}</Text>}
     {account.windows.length && account.statusDetail ? <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>{account.statusDetail}</Text> : null}
     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
         {[account.resetCredits == null ? "" : `↺ ${account.resetCredits} reset${account.resetCredits === 1 ? "" : "s"}`,
-          account.creditBalance ? `${account.windows.some((w) => w.remaining !== null && w.remaining <= 0) ? "Using credits" : "Credits"} · ${account.creditBalance}` : ""]
+          account.creditBalance ? `${account.windows.some((w) => w.remaining !== null && w.remaining <= 0) ? "Using credits" : "Credits"} · ${account.creditBalance}` : "",
+          account.balanceLabel ? `Spend ${account.balanceLabel}` : "",
+          account.usage ? `${compactNumber(account.usage.requests)} req · ${compactNumber(account.usage.tokens)} tokens${account.usage.failures ? ` · ${account.usage.failures} failed` : ""}` : ""]
           .filter(Boolean).join("  ")}
       </Text>
       <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>

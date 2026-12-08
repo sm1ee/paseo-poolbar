@@ -18,7 +18,7 @@ export function quotaColor(remaining: number | null, theme: PluginTheme): string
     : remaining <= 30 ? theme.colors.statusWarning : theme.colors.accent;
 }
 
-export function QuotaBar({ window, theme, now, showReset = true }: { window: QuotaWindow; theme: PluginTheme; now: number; showReset?: boolean }) {
+export function QuotaBar({ window, theme, now, showReset = true, pace }: { window: QuotaWindow; theme: PluginTheme; now: number; showReset?: boolean; pace?: string | null }) {
   const color = quotaColor(window.remaining, theme);
   return <View style={{ gap: 6, flex: 1, minWidth: 140 }}>
     <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
@@ -33,6 +33,7 @@ export function QuotaBar({ window, theme, now, showReset = true }: { window: Quo
       {new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(window.remainingCredits)} / {new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(window.capacityCredits)} credits
     </Text> : null}
     {showReset ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} accessibilityLabel={window.resetsAt ? `Reset: ${window.resetsAt}` : undefined}>{resetLabel(window.resetsAt, now)}</Text> : null}
+    {pace ? <Text style={{ color: /^(Runs out|Empty)/.test(pace) ? theme.colors.statusWarning : theme.colors.foregroundMuted, fontSize: 11 }}>{pace}</Text> : null}
   </View>;
 }
 
