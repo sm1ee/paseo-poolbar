@@ -1,7 +1,7 @@
 {
   "name": "paseo-poolbar",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pooled AI coding quotas (codex-lb, CLIProxyAPI, local CLIs) in Paseo.",
   "license": "MIT",
   "author": "sm1ee",
